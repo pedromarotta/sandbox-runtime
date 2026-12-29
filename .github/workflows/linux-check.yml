@@ -1,0 +1,74 @@
+name: linux-check
+on: { push: { branches: [linux-check] } }
+permissions: { contents: read }
+jobs:
+  check:
+    name: ${{ matrix.src }} / ${{ matrix.arch }} / ${{ matrix.bwrap }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: { src: [after], arch: [x86-64, arm64], bwrap: [packaged, '0.12', '0.4'] }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 3 }
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with: { node-version: '22' }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.4.2 }
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with: { distribution: temurin, java-version: '21', problem-matcher: false }
+      - name: System setup
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap libseccomp-dev gcc socat ripgrep apparmor-profiles zsh meson ninja-build libcap-dev pkg-config autoconf automake libtool
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+      - name: Build bubblewrap
+        if: matrix.bwrap != 'packaged'
+        run: |
+          git clone -q --filter=blob:none https://github.com/containers/bubblewrap.git "$RUNNER_TEMP/bw" && cd "$RUNNER_TEMP/bw"
+          if [ "${{ matrix.bwrap }}" = 0.12 ]; then
+            git checkout -q 2a76602a8c71f36c1527cf9fc3417d9149822e0c
+            meson setup _build --prefix="$RUNNER_TEMP/bwrap" -Dselinux=disabled -Dman=disabled -Dbash_completion=disabled -Dzsh_completion=disabled
+            ninja -C _build install
+          else
+            git checkout -q 5feb64dc60c936a7f9e424df9478aae9b88ee48a
+            NOCONFIGURE=1 ./autogen.sh && ./configure --prefix="$RUNNER_TEMP/bwrap" --disable-man --disable-selinux && make && make install
+          fi
+          echo "$RUNNER_TEMP/bwrap/bin" >> "$GITHUB_PATH"
+      - name: Install and build
+        run: |
+          bwrap --version
+          bwrap --unshare-pid --unshare-user --cap-drop ALL --ro-bind / / --proc /proc true
+          npm install
+          mkdir /tmp/before && cp -r src package.json /tmp/before/ && ln -s "$PWD/node_modules" /tmp/before/node_modules
+          git show HEAD~2:src/sandbox/linux-sandbox-utils.ts > /tmp/before/src/sandbox/linux-sandbox-utils.ts
+          if [ ${{ matrix.src }} = before ]; then cp /tmp/before/src/sandbox/linux-sandbox-utils.ts src/sandbox/linux-sandbox-utils.ts; fi
+          npm run build:seccomp && npm run build:java-agent && npm run build
+      - name: Reported configuration, through the CLI
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p /tmp/ro-repro/ws && cd /tmp/ro-repro/ws && echo keep > keep.txt && echo secret > ../secret.txt
+          echo '{"network":{"allowedDomains":[],"deniedDomains":[]},"filesystem":{"denyRead":["/tmp/ro-repro"],"allowRead":["/tmp/ro-repro/ws"],"allowWrite":["/tmp/ro-repro/ws"],"denyWrite":["/tmp/ro-repro/ws"]}}' > /tmp/s.json
+          node "$GITHUB_WORKSPACE/dist/cli.js" --settings /tmp/s.json -c 'ls -A; cat /tmp/ro-repro/secret.txt; echo x > .gitconfig; echo x >> keep.txt; echo RAN' || echo "exit $?"
+          echo "host after:"; ls -A; cat keep.txt
+      - name: Attack random configurations
+        if: ${{ !cancelled() && matrix.src == 'after' }}
+        run: |
+          pids=(); for s in 1 2 3 4; do bun linux-check/attack.ts $((s * 7919)) 300 > /tmp/atk$s.log 2>&1 & pids+=($!); done
+          bad=0; for p in "${pids[@]}"; do wait $p || bad=1; done; cat /tmp/atk*.log; exit $bad
+      - name: Control, the attack must catch a build with the write denies removed
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir /tmp/broken && cp -r src package.json /tmp/broken/ && ln -s "$PWD/node_modules" /tmp/broken/node_modules
+          sed -i 's/^    args.push(denyWriteArgs\[i\]!, denyWriteArgs\[i + 1\]!, dest)$//' /tmp/broken/src/sandbox/linux-sandbox-utils.ts
+          ! cmp -s src/sandbox/linux-sandbox-utils.ts /tmp/broken/src/sandbox/linux-sandbox-utils.ts
+          sed "s#'../src/#'/tmp/broken/src/#" linux-check/attack.ts > linux-check/control.ts
+          if bun linux-check/control.ts 7 150 > /tmp/control.log; then cat /tmp/control.log; exit 1; fi; head -1 /tmp/control.log | sed 's/^/CONTROL /'
+      - name: Mount-plan suites
+        if: ${{ !cancelled() }}
+        run: bun test test/sandbox/linux-one-mount-per-destination.test.ts test/sandbox/readonly-deny-dir-binds.test.ts test/sandbox/readonly-deny-dir-stubs.test.ts test/sandbox/linux-ancestor-pin.test.ts test/sandbox/linux-mount-plan-record.test.ts test/sandbox/path-canonicalization.test.ts test/sandbox/credential-deny.test.ts test/sandbox/symlink-boundary.test.ts test/sandbox/stale-mount-point.test.ts
+      - name: Lint, types and full suite
+        if: ${{ !cancelled() && matrix.bwrap != '0.4' }}
+        run: npx eslint src test && npm run typecheck && npm test
